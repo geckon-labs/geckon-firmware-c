@@ -19,13 +19,13 @@ extern "C" {
 #define PINS_COUNT       48
 
 /* ---- Port 0 --------------------------------------------------------- */
-#define PIN_SERIAL1_TX   6   // P0.00
-#define PIN_SERIAL1_RX   8   // P0.01
+#define PIN_SERIAL1_TX   6   // P0.06 (silkscreen D1)
+#define PIN_SERIAL1_RX   8   // P0.08 (silkscreen D0)
 #define PIN_002          2   // P0.02
-#define PIN_003          3   // P0.03  ← WS2812B data line (Geckon)
+#define PIN_003          3   // P0.03  — not broken out on this board
 #define PIN_004          4   // P0.04
 #define PIN_005          5   // P0.05
-#define PIN_006          6   // P0.06
+#define PIN_006          6   // P0.06  ← WS2812B data line (Geckon), silkscreen D1
 #define PIN_007          7   // P0.07
 #define PIN_008          8   // P0.08
 #define PIN_009          9   // P0.09

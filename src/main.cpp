@@ -14,12 +14,24 @@
 #define VCC_ENABLE_PIN    PIN_013
 
 /* ---- LED strip -------------------------------------------------------- */
-/* P0.03 (Arduino pin 3 on nicenano variant) — matches Zephyr/Rust firmware */
-#define LED_PIN           PIN_003
-#define MAX_LEDS          256
+/* Data line: P0.06 — silkscreen "D1" on the ProMicro nRF52840 SuperMini.
+ * Verified against the physical board; P0.03 is not broken out at all.    */
+#define LED_PIN           PIN_006
+
+/* MAX_LEDS is the physical strip length, not a generous ceiling: it sets
+ * both the per-frame heap allocation in Adafruit_NeoPixel's nRF52 PWM/DMA
+ * path (numBytes*8*2 + 4 bytes, re-malloc'd on every show()) and the wire
+ * time (~30us per LED). Oversizing it makes that allocation more likely to
+ * fail, which silently drops show() into an interrupt-sensitive bit-bang
+ * fallback and garbles the strip. Keep it equal to the real LED count.    */
+#define MAX_LEDS          144
 #define MAX_CELLS          64
-#define DEFAULT_CELLS      16
+#define DEFAULT_CELLS      36   /* 36 cells x 4 LEDs = 144 = whole strip   */
 #define DEFAULT_LEDS_CELL   4
+
+/* Power-on brightness. 144 LEDs at full white is ~8.6A; a bench 5V supply
+ * that sags will brown the strip out and look like a signal fault.        */
+#define BOOT_BRIGHTNESS    64
 
 static Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
@@ -85,6 +97,45 @@ static void resetCellAnims()
     for (int i = 0; i < MAX_CELLS; i++) {
         anim_init_static(&cellAnims[i], black);
         savedBrightness[i] = 255;
+    }
+}
+
+/* nRF52840 GPIOs come up in standard drive (~0.5mA). WS2812B wants sharp
+ * edges at 800kHz, so put the data pin in high drive (H0H1, ~5mA). This
+ * survives the PWM peripheral taking the pin over — PSEL only routes the
+ * peripheral, PIN_CNF still controls the pad.                             */
+static void ledPinHighDrive()
+{
+    uint32_t       gpio = g_ADigitalPinMap[LED_PIN];
+    NRF_GPIO_Type *port = (gpio < 32) ? NRF_P0 : NRF_P1;
+    uint32_t       idx  = gpio & 0x1F;
+
+    uint32_t cnf = port->PIN_CNF[idx];
+    cnf &= ~GPIO_PIN_CNF_DRIVE_Msk;
+    cnf |=  (GPIO_PIN_CNF_DRIVE_H0H1 << GPIO_PIN_CNF_DRIVE_Pos);
+    port->PIN_CNF[idx] = cnf;
+}
+
+/* Power-on state: a rainbow wave travelling the length of the strip.
+ * Doubles as a wiring self-test — a healthy strip lights every LED and the
+ * hue moves smoothly, so dark or randomly-coloured runs point at the data
+ * line or the supply rather than at the firmware.                         */
+static void startBootWave()
+{
+    uint32_t     w     = gridWidth();
+    geckon_rgb_t white{255, 255, 255};
+
+    for (uint32_t c = 0; c < totalCells && c < MAX_CELLS; c++) {
+        uint32_t start, end;
+        if (!mapping_get_led_range(totalCells, ledsPerCell, w, true, c, &start, &end))
+            continue;
+
+        anim_init(&cellAnims[c], ANIM_RAINBOW, white, 1);
+        /* Phase by physical LED position, not cell index, so the wave reads
+         * smoothly along the strip even under snake ordering. */
+        cellAnims[c].progress   = static_cast<float>(start) / static_cast<float>(MAX_LEDS);
+        cellAnims[c].brightness = BOOT_BRIGHTNESS;
+        savedBrightness[c]      = BOOT_BRIGHTNESS;
     }
 }
 
@@ -188,10 +239,11 @@ void setup()
     digitalWrite(VCC_ENABLE_PIN, HIGH);
     delay(1); /* let rail stabilise before driving data */
 
-    /* LED strip */
+    /* LED strip. Deliberately no clear()/show() here — the strip must light
+     * on power-up, not blink dark first. Cell config has to be loaded before
+     * the first frame so the wave spans the whole strip.                   */
     strip.begin();
-    strip.clear();
-    strip.show();
+    ledPinHighDrive();
     strip.setBrightness(255);
 
     /* Persistent config */
@@ -199,6 +251,11 @@ void setup()
     flash_config_load(&totalCells, &ledsPerCell);
 
     resetCellAnims();
+    startBootWave();
+
+    /* Push the first frame before BLE bring-up — Bluefruit.begin() takes
+     * long enough that rendering after it would show as a dark gap.       */
+    renderFrame(0.0f);
 
     /* BLE */
     Bluefruit.begin();

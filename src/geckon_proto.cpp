@@ -108,7 +108,58 @@ bool geckon_proto_decode(const uint8_t *buf, size_t len, geckon_message_t *out)
                 return decode_set_animation(sub, sub_n, &out->set_animation);
         case 4: out->type = GECKON_MSG_SET_BRIGHTNESS;
                 return decode_set_brightness(sub, sub_n, &out->set_brightness);
+        case 5: /* GetDeviceInfo carries no fields — presence is the request */
+                out->type = GECKON_MSG_GET_DEVICE_INFO;
+                return true;
         }
     }
     return false;
+}
+
+/* ---- Encoding --------------------------------------------------------- */
+
+static size_t write_varint(uint8_t *buf, size_t cap, size_t pos, uint64_t v)
+{
+    while (v > 0x7F) {
+        if (pos >= cap) return cap + 1;   /* overflow — caller detects */
+        buf[pos++] = static_cast<uint8_t>((v & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    if (pos >= cap) return cap + 1;
+    buf[pos++] = static_cast<uint8_t>(v & 0x7F);
+    return pos;
+}
+
+/* Writes one wire-type-0 field (tag + value). */
+static size_t write_field(uint8_t *buf, size_t cap, size_t pos,
+                          uint32_t field_no, uint64_t value)
+{
+    pos = write_varint(buf, cap, pos, static_cast<uint64_t>(field_no) << 3);
+    if (pos > cap) return pos;
+    return write_varint(buf, cap, pos, value);
+}
+
+size_t geckon_proto_encode_device_info(const geckon_device_info_t *info,
+                                       uint8_t *buf, size_t cap)
+{
+    /* Build the sub-message first — the outer length prefix is only known
+     * once its encoded size is. */
+    uint8_t inner[GECKON_DEVICE_INFO_MAX_LEN];
+    size_t  n = 0;
+
+    n = write_field(inner, sizeof(inner), n, 1, info->device_id);
+    n = write_field(inner, sizeof(inner), n, 2, info->firmware_version);
+    n = write_field(inner, sizeof(inner), n, 3, info->total_cells);
+    n = write_field(inner, sizeof(inner), n, 4, info->leds_per_cell);
+    n = write_field(inner, sizeof(inner), n, 5, info->led_count);
+    if (n > sizeof(inner)) return 0;
+
+    /* Outer: GeckonMessage field 6, wire type 2 */
+    size_t pos = 0;
+    pos = write_varint(buf, cap, pos, (6u << 3) | 2u);
+    pos = write_varint(buf, cap, pos, n);
+    if (pos > cap || pos + n > cap) return 0;
+
+    for (size_t i = 0; i < n; i++) buf[pos + i] = inner[i];
+    return pos + n;
 }

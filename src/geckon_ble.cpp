@@ -3,7 +3,8 @@
 
 /*
  * Service UUID : 9e700001-98ab-4abb-8c58-e397652c7a4d
- * RX Char UUID : 9e700002-98ab-4abb-8c58-e397652c7a4d
+ * RX Char UUID : 9e700002-98ab-4abb-8c58-e397652c7a4d  (app → device, write)
+ * TX Char UUID : 9e700003-98ab-4abb-8c58-e397652c7a4d  (device → app, read/notify)
  *
  * UUIDs stored little-endian as required by the nRF SoftDevice.
  * Conversion: reverse the full 128-bit value byte-by-byte.
@@ -16,9 +17,14 @@ static const uint8_t kRxUuid[16] = {
     0x4d, 0x7a, 0x2c, 0x65, 0x97, 0xe3, 0x58, 0x8c,
     0xbb, 0x4a, 0xab, 0x98, 0x02, 0x00, 0x70, 0x9e
 };
+static const uint8_t kTxUuid[16] = {
+    0x4d, 0x7a, 0x2c, 0x65, 0x97, 0xe3, 0x58, 0x8c,
+    0xbb, 0x4a, 0xab, 0x98, 0x03, 0x00, 0x70, 0x9e
+};
 
 static BLEService        s_svc(kSvcUuid);
 static BLECharacteristic s_rxChar(kRxUuid);
+static BLECharacteristic s_txChar(kTxUuid);
 
 static geckon_ble_write_cb_t s_writeCb = nullptr;
 
@@ -41,6 +47,16 @@ static void onDisconnect(uint16_t /*conn_hdl*/, uint8_t /*reason*/)
     geckon_ble_start_adv();
 }
 
+void geckon_ble_preconfig()
+{
+    /* Raise the ATT MTU above the SoftDevice's 23-byte default. A DeviceInfo
+     * notification is ~26 bytes and would not otherwise fit in one PDU.
+     * Must run before Bluefruit.begin() — it sizes the SoftDevice RAM. */
+    Bluefruit.configPrphConn(64, BLE_GAP_EVENT_LENGTH_DEFAULT,
+                             BLE_GATTS_HVN_TX_QUEUE_SIZE_DEFAULT,
+                             BLE_GATTC_WRITE_CMD_TX_QUEUE_SIZE_DEFAULT);
+}
+
 void geckon_ble_begin(geckon_ble_write_cb_t cb)
 {
     s_writeCb = cb;
@@ -48,14 +64,35 @@ void geckon_ble_begin(geckon_ble_write_cb_t cb)
     Bluefruit.Periph.setConnectCallback(onConnect);
     Bluefruit.Periph.setDisconnectCallback(onDisconnect);
 
-    /* Register GATT service + characteristic */
+    /* Register GATT service + characteristics */
     s_svc.begin();
 
+    /* setPermission(read_perm, write_perm). This characteristic is write-only,
+     * so write must be OPEN — granting read instead silently drops every
+     * incoming command: a write-without-response is an ATT Write Command, and
+     * the spec has the server discard commands it may not apply rather than
+     * return an error, so the app sees a healthy link and no effect. */
     s_rxChar.setProperties(CHR_PROPS_WRITE | CHR_PROPS_WRITE_WO_RESP);
-    s_rxChar.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
+    s_rxChar.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
     s_rxChar.setMaxLen(64);
     s_rxChar.setWriteCallback(onRxWrite);
     s_rxChar.begin();
+
+    /* Device → app. Readable so the app can fetch the layout immediately on
+     * connect without a request round-trip; notify keeps it fresh afterwards. */
+    s_txChar.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
+    s_txChar.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
+    s_txChar.setMaxLen(GECKON_DEVICE_INFO_MAX_LEN);
+    s_txChar.begin();
+}
+
+void geckon_ble_publish(const uint8_t *data, uint16_t len)
+{
+    if (!data || len == 0) return;
+    /* write() updates the stored attribute so a plain read returns it;
+     * notify() pushes to a subscriber and is a no-op when none exists. */
+    s_txChar.write(data, len);
+    s_txChar.notify(data, len);
 }
 
 void geckon_ble_start_adv()

@@ -29,6 +29,10 @@
 #define DEFAULT_CELLS      36   /* 36 cells x 4 LEDs = 144 = whole strip   */
 #define DEFAULT_LEDS_CELL   4
 
+/* Reported to the app in DeviceInfo. Bump on any wire-protocol change.
+ * 2 = adds the TX characteristic and all-cells writes.                    */
+#define FW_VERSION          2
+
 /* Power-on brightness. 144 LEDs at full white is ~8.6A; a bench 5V supply
  * that sags will brown the strip out and look like a signal fault.        */
 #define BOOT_BRIGHTNESS    64
@@ -98,6 +102,23 @@ static void resetCellAnims()
         anim_init_static(&cellAnims[i], black);
         savedBrightness[i] = 255;
     }
+}
+
+/* Publishes the current layout on the TX characteristic. Call whenever the
+ * config changes so a connected app never acts on a stale split. */
+static void publishDeviceInfo()
+{
+    geckon_device_info_t info;
+    info.device_id = (static_cast<uint64_t>(NRF_FICR->DEVICEID[1]) << 32) |
+                      static_cast<uint64_t>(NRF_FICR->DEVICEID[0]);
+    info.firmware_version = FW_VERSION;
+    info.total_cells      = totalCells;
+    info.leds_per_cell    = ledsPerCell;
+    info.led_count        = MAX_LEDS;
+
+    uint8_t buf[GECKON_DEVICE_INFO_MAX_LEN];
+    size_t  n = geckon_proto_encode_device_info(&info, buf, sizeof(buf));
+    if (n > 0) geckon_ble_publish(buf, static_cast<uint16_t>(n));
 }
 
 /* nRF52840 GPIOs come up in standard drive (~0.5mA). WS2812B wants sharp
@@ -172,25 +193,39 @@ static bool processCommands()
 
         case GECKON_MSG_SET_COLOR: {
             uint32_t idx = msg.set_color.cell_index;
-            if (idx < MAX_CELLS) {
-                geckon_rgb_t c{static_cast<uint8_t>(msg.set_color.r),
-                               static_cast<uint8_t>(msg.set_color.g),
-                               static_cast<uint8_t>(msg.set_color.b)};
+            geckon_rgb_t c{static_cast<uint8_t>(msg.set_color.r),
+                           static_cast<uint8_t>(msg.set_color.g),
+                           static_cast<uint8_t>(msg.set_color.b)};
+            if (idx == GECKON_CELL_ALL) {
+                for (int i = 0; i < MAX_CELLS; i++) {
+                    anim_init_static(&cellAnims[i], c);
+                    cellAnims[i].brightness = savedBrightness[i];
+                }
+            } else if (idx < MAX_CELLS) {
                 anim_init_static(&cellAnims[idx], c);
+                cellAnims[idx].brightness = savedBrightness[idx];
             }
             break;
         }
 
         case GECKON_MSG_SET_ANIMATION: {
-            uint32_t idx = msg.set_animation.cell_index;
-            if (idx < MAX_CELLS) {
-                geckon_rgb_t c{static_cast<uint8_t>(msg.set_animation.r),
-                               static_cast<uint8_t>(msg.set_animation.g),
-                               static_cast<uint8_t>(msg.set_animation.b)};
-                anim_init(&cellAnims[idx],
-                          anim_effect_from_id(msg.set_animation.effect),
-                          c,
-                          static_cast<uint8_t>(msg.set_animation.speed));
+            uint32_t      idx = msg.set_animation.cell_index;
+            anim_effect_t fx  = anim_effect_from_id(msg.set_animation.effect);
+            uint8_t       spd = static_cast<uint8_t>(msg.set_animation.speed);
+            geckon_rgb_t  c{static_cast<uint8_t>(msg.set_animation.r),
+                            static_cast<uint8_t>(msg.set_animation.g),
+                            static_cast<uint8_t>(msg.set_animation.b)};
+            /* anim_init() resets brightness to 255, which would flash the
+             * strip to full on every colour change. Restore what the user
+             * last set so brightness survives independently of colour. */
+            if (idx == GECKON_CELL_ALL) {
+                for (int i = 0; i < MAX_CELLS; i++) {
+                    anim_init(&cellAnims[i], fx, c, spd);
+                    cellAnims[i].brightness = savedBrightness[i];
+                }
+            } else if (idx < MAX_CELLS) {
+                anim_init(&cellAnims[idx], fx, c, spd);
+                cellAnims[idx].brightness = savedBrightness[idx];
             }
             break;
         }
@@ -200,7 +235,7 @@ static bool processCommands()
                                msg.set_brightness.brightness > 255
                                ? 255 : msg.set_brightness.brightness);
             uint32_t idx = msg.set_brightness.cell_index;
-            if (idx == 0xFFFFu) {
+            if (idx == GECKON_CELL_ALL) {
                 for (int i = 0; i < MAX_CELLS; i++) {
                     cellAnims[i].brightness = b;
                     savedBrightness[i]      = b;
@@ -220,9 +255,14 @@ static bool processCommands()
                 ledsPerCell = lc;
                 resetCellAnims();
                 flash_config_save(totalCells, ledsPerCell);
+                publishDeviceInfo();   /* layout changed — tell the app */
             }
             break;
         }
+
+        case GECKON_MSG_GET_DEVICE_INFO:
+            publishDeviceInfo();
+            break;
 
         default: break;
         }
@@ -258,10 +298,14 @@ void setup()
     renderFrame(0.0f);
 
     /* BLE */
+    geckon_ble_preconfig();          /* must precede begin() — sizes SD RAM */
     Bluefruit.begin();
     Bluefruit.setName("Geckon Display");
     Bluefruit.setTxPower(4);
     geckon_ble_begin(onBleWrite);
+    /* Seed the TX characteristic before advertising so the very first read
+     * after a connect already returns the real layout. */
+    publishDeviceInfo();
     geckon_ble_start_adv();
 
     lastActivityMs = millis();

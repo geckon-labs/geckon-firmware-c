@@ -6,6 +6,7 @@
 #include "animation.h"
 #include "mapping.h"
 #include "flash_config.h"
+#include "board_config.h"
 
 /* ---- VCC enable -------------------------------------------------------
  * P0.13 gates the 3.3V rail to all external peripherals (LEDs, sensors).
@@ -18,39 +19,57 @@
  * Verified against the physical board; P0.03 is not broken out at all.    */
 #define LED_PIN           PIN_006
 
-/* MAX_LEDS is the physical strip length, not a generous ceiling: it sets
- * both the per-frame heap allocation in Adafruit_NeoPixel's nRF52 PWM/DMA
- * path (numBytes*8*2 + 4 bytes, re-malloc'd on every show()) and the wire
- * time (~30us per LED). Oversizing it makes that allocation more likely to
- * fail, which silently drops show() into an interrupt-sensitive bit-bang
- * fallback and garbles the strip. Keep it equal to the real LED count.    */
-#define MAX_LEDS          144
-#define MAX_CELLS          64
-#define DEFAULT_CELLS      36   /* 36 cells x 4 LEDs = 144 = whole strip   */
-#define DEFAULT_LEDS_CELL   4
+/* The layout comes from the board profile selected at build time — see
+ * board_config.h and the [env:geckon_*] blocks in platformio.ini. It is not
+ * a runtime value: MAX_LEDS sets both the per-frame heap allocation in
+ * Adafruit_NeoPixel's nRF52 PWM/DMA path (numBytes*8*2 + 4 bytes, re-malloc'd
+ * on every show()) and the wire time (~30us per LED), so it has to equal the
+ * real LED count of the enclosure this binary is flashed into.            */
+#define MAX_LEDS          GECKON_LED_COUNT
+#define MAX_CELLS         GECKON_CELLS
 
 /* Reported to the app in DeviceInfo. Bump on any wire-protocol change.
- * 2 = adds the TX characteristic and all-cells writes.                    */
-#define FW_VERSION          2
+ * 2 = adds the TX characteristic and all-cells writes.
+ * 3 = adds grid_width and board_name to DeviceInfo; the layout is fixed at
+ *     build time and SetConfig no longer moves it.
+ * 4 = adds SetIdle. Idle standby is off at power-on and configured by the
+ *     app; a v3 device idles after 60s whether or not anyone asked.        */
+#define FW_VERSION          4
 
-/* Power-on brightness. 144 LEDs at full white is ~8.6A; a bench 5V supply
- * that sags will brown the strip out and look like a signal fault.        */
-#define BOOT_BRIGHTNESS    64
+/* Brightness everywhere in this file is RELATIVE to GECKON_MAX_BRIGHTNESS,
+ * which the strip applies as a hard ceiling — 255 here is the brightest the
+ * enclosure may safely run, not the brightest the LEDs can physically go.
+ *
+ * Power-on is 80% of that: bright enough to read as a self-test, short of the
+ * thermal and current worst case. */
+#define BOOT_BRIGHTNESS   204
 
 static Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
 /* ---- Timing ----------------------------------------------------------- */
 #define FPS_ACTIVE        30
-#define FPS_IDLE           5
-#define IDLE_TIMEOUT_MS   60000UL
-#define IDLE_BRIGHTNESS    25
+
+/* Idle standby is a runtime setting rather than a constant: the board profile
+ * supplies only the power-on default — off — and the app pushes the user's
+ * choice with SetIdle on every connect. Nothing is persisted, so a unit that is
+ * power-cycled away from the app comes back to the default and stays lit. */
+static bool     idleEnabled   = (GECKON_IDLE_ENABLED != 0);
+static uint32_t idleTimeoutMs = GECKON_IDLE_TIMEOUT_S * 1000UL;
+static uint32_t idleFps       = GECKON_IDLE_FPS;
+
+static_assert(GECKON_IDLE_FPS <= FPS_ACTIVE,
+              "GECKON_IDLE_FPS must not exceed FPS_ACTIVE — standby is a "
+              "slowdown, not a speed-up");
 
 /* ---- Application state ----------------------------------------------- */
 static anim_state_t cellAnims[MAX_CELLS];
 static uint8_t      savedBrightness[MAX_CELLS];
 
-static uint32_t totalCells  = DEFAULT_CELLS;
-static uint32_t ledsPerCell = DEFAULT_LEDS_CELL;
+/* Fixed by the board profile. Const on purpose: a Geckon unit is a sealed
+ * lighting box built around a figure, so a layout that can drift at runtime
+ * can only ever be wrong. */
+static const uint32_t totalCells  = GECKON_CELLS;
+static const uint32_t ledsPerCell = GECKON_LEDS_PER_CELL;
 
 static bool     isIdle          = false;
 static uint32_t lastActivityMs  = 0;
@@ -88,11 +107,13 @@ static void onBleWrite(const geckon_message_t *msg)
 }
 
 /* ---- Helpers ---------------------------------------------------------- */
+/* Cells per row, from the board profile. This used to be guessed from the
+ * cell count, which meant the real geometry existed nowhere the app could
+ * read it — so the app guessed too, and a 36-cell unit came up as a 16-cell
+ * one. It is published in DeviceInfo now. */
 static uint32_t gridWidth()
 {
-    if (totalCells >= 40) return 8;
-    if (totalCells >= 16) return 4;
-    return 3;
+    return GECKON_GRID_WIDTH;
 }
 
 static void resetCellAnims()
@@ -101,6 +122,28 @@ static void resetCellAnims()
     for (int i = 0; i < MAX_CELLS; i++) {
         anim_init_static(&cellAnims[i], black);
         savedBrightness[i] = 255;
+    }
+}
+
+/* Standby: dim the whole strip and render lazily. savedBrightness[] is what
+ * makes this reversible — each cell's own level is stashed on the way in, so
+ * waking restores what the user set rather than a single global value. */
+static void enterIdle()
+{
+    isIdle        = true;
+    framePeriodMs = 1000u / idleFps;
+    for (int i = 0; i < MAX_CELLS; i++) {
+        savedBrightness[i]      = cellAnims[i].brightness;
+        cellAnims[i].brightness = GECKON_IDLE_BRIGHTNESS;
+    }
+}
+
+static void exitIdle()
+{
+    isIdle        = false;
+    framePeriodMs = 1000u / FPS_ACTIVE;
+    for (int i = 0; i < MAX_CELLS; i++) {
+        cellAnims[i].brightness = savedBrightness[i];
     }
 }
 
@@ -115,6 +158,8 @@ static void publishDeviceInfo()
     info.total_cells      = totalCells;
     info.leds_per_cell    = ledsPerCell;
     info.led_count        = MAX_LEDS;
+    info.grid_width       = gridWidth();
+    info.board_name       = GECKON_BOARD_NAME;
 
     uint8_t buf[GECKON_DEVICE_INFO_MAX_LEN];
     size_t  n = geckon_proto_encode_device_info(&info, buf, sizeof(buf));
@@ -247,16 +292,41 @@ static bool processCommands()
             break;
         }
 
-        case GECKON_MSG_SET_CONFIG: {
-            uint32_t tc = msg.set_config.total_cells;
-            uint32_t lc = msg.set_config.leds_per_cell;
-            if (tc > 0 && tc <= MAX_CELLS && lc > 0 && lc <= 10) {
-                totalCells  = tc;
-                ledsPerCell = lc;
-                resetCellAnims();
-                flash_config_save(totalCells, ledsPerCell);
-                publishDeviceInfo();   /* layout changed — tell the app */
-            }
+        case GECKON_MSG_SET_CONFIG:
+            /* Ignored by design. The layout is a property of the enclosure,
+             * fixed at build time by the board profile, and this message is
+             * how it used to go wrong: an app that sent SetConfig(16, 4) to a
+             * 144-LED unit left 80 LEDs dark, and the split was persisted, so
+             * the fault outlived both the write and the firmware.
+             *
+             * Re-publish instead, so a caller that still sends this learns the
+             * real layout rather than assuming its request took effect. An
+             * admin path may reinstate the write later; it will need the flash
+             * format in flash_config.h and a way to prove the enclosure
+             * actually changed. */
+            publishDeviceInfo();
+            break;
+
+        case GECKON_MSG_SET_IDLE: {
+            /* Standby is the app's call and is re-pushed on every connect, so
+             * this is the only place it is ever set — nothing here writes to
+             * flash. Values are clamped rather than rejected: a caller that
+             * asks for 0 fps still leaves a device that renders.
+             *
+             * Turning standby off while the strip is dimmed needs no special
+             * case — this is a command, so the activity check in loop() has
+             * already woken it by the time the new setting is read. */
+            idleEnabled = msg.set_idle.enabled != 0;
+
+            uint32_t t = msg.set_idle.timeout_s;
+            if (t < GECKON_IDLE_TIMEOUT_MIN_S) t = GECKON_IDLE_TIMEOUT_MIN_S;
+            if (t > GECKON_IDLE_TIMEOUT_MAX_S) t = GECKON_IDLE_TIMEOUT_MAX_S;
+            idleTimeoutMs = t * 1000UL;
+
+            uint32_t f = msg.set_idle.fps;
+            if (f < GECKON_IDLE_FPS_MIN) f = GECKON_IDLE_FPS_MIN;
+            if (f > FPS_ACTIVE)          f = FPS_ACTIVE;
+            idleFps = f;
             break;
         }
 
@@ -280,15 +350,21 @@ void setup()
     delay(1); /* let rail stabilise before driving data */
 
     /* LED strip. Deliberately no clear()/show() here — the strip must light
-     * on power-up, not blink dark first. Cell config has to be loaded before
-     * the first frame so the wave spans the whole strip.                   */
+     * on power-up, not blink dark first.                                   */
     strip.begin();
     ledPinHighDrive();
-    strip.setBrightness(255);
+    /* The thermal ceiling, enforced once at the strip. Every per-cell value is
+     * scaled into this on show(), so nothing downstream — boot wave, idle
+     * dimming, a future effect, a malformed SetBrightness — can drive the box
+     * hotter than the profile allows. */
+    strip.setBrightness(GECKON_MAX_BRIGHTNESS);
 
-    /* Persistent config */
+    /* Retire any layout persisted by firmware <= v2. The layout is compile
+     * time now, so a leftover file cannot change this boot — clearing it
+     * stops a future reader from trusting a split that no longer matches the
+     * board. This is what un-sticks a unit that the old app pinned to 64. */
     flash_config_init();
-    flash_config_load(&totalCells, &ledsPerCell);
+    flash_config_purge_stale();
 
     resetCellAnims();
     startBootWave();
@@ -324,25 +400,18 @@ void loop()
 
     bool gotCmd = processCommands();
 
-    /* Activity / idle management */
+    /* Activity / idle management. Waking is unconditional — a unit left dim by
+     * a setting the user has since turned off must still come back on the next
+     * command, so only the descent into standby is gated. */
     if (gotCmd) {
         lastActivityMs = now;
-        if (isIdle) {
-            isIdle        = false;
-            framePeriodMs = 1000u / FPS_ACTIVE;
-            for (int i = 0; i < MAX_CELLS; i++) {
-                cellAnims[i].brightness = savedBrightness[i];
-            }
-        }
-    } else if (!isIdle && (now - lastActivityMs) >= IDLE_TIMEOUT_MS) {
-        isIdle        = true;
-        framePeriodMs = 1000u / FPS_IDLE;
-        for (int i = 0; i < MAX_CELLS; i++) {
-            savedBrightness[i]      = cellAnims[i].brightness;
-            cellAnims[i].brightness = IDLE_BRIGHTNESS;
-        }
+        if (isIdle) exitIdle();
+    } else if (idleEnabled && !isIdle &&
+               (now - lastActivityMs) >= idleTimeoutMs) {
+        enterIdle();
     }
 
-    float dt = isIdle ? (1.0f / FPS_IDLE) : (1.0f / FPS_ACTIVE);
+    float dt = isIdle ? (1.0f / static_cast<float>(idleFps))
+                      : (1.0f / FPS_ACTIVE);
     renderFrame(dt);
 }

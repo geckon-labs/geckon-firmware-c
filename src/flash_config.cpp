@@ -5,46 +5,34 @@
 
 using namespace Adafruit_LittleFS_Namespace;
 
-#define CONFIG_FILE       "/geckon.cfg"
-#define FLASH_COOLDOWN_MS 10000UL
-
-static uint32_t s_lastSaveMs = 0;
+#define CONFIG_FILE "/geckon.cfg"
 
 void flash_config_init()
 {
     InternalFS.begin();
 }
 
-void flash_config_load(uint32_t *total_cells, uint32_t *leds_per_cell)
+bool flash_config_purge_stale()
 {
-    if (!InternalFS.exists(CONFIG_FILE)) return;
+    if (!InternalFS.exists(CONFIG_FILE)) return false;
+
+    uint8_t header[5] = {0};
+    bool    valid     = false;
 
     File f(InternalFS);
-    if (!f.open(CONFIG_FILE, FILE_O_READ)) return;
-
-    uint32_t tc = 0, lc = 0;
-    bool ok = (f.read(&tc, sizeof(tc)) == (int)sizeof(tc)) &&
-              (f.read(&lc, sizeof(lc)) == (int)sizeof(lc));
-    f.close();
-
-    if (ok && tc > 0 && tc <= 64 && lc > 0 && lc <= 10) {
-        *total_cells   = tc;
-        *leds_per_cell = lc;
+    if (f.open(CONFIG_FILE, FILE_O_READ)) {
+        valid = (f.read(header, sizeof(header)) == (int)sizeof(header)) &&
+                header[0] == GECKON_CFG_MAGIC_0 &&
+                header[1] == GECKON_CFG_MAGIC_1 &&
+                header[2] == GECKON_CFG_MAGIC_2 &&
+                header[3] == GECKON_CFG_MAGIC_3 &&
+                header[4] == GECKON_CFG_VERSION;
+        f.close();
     }
-}
+    /* A file we cannot open is as unusable as one that fails the stamp —
+     * either way it must not survive to be half-read by a later boot. */
+    if (valid) return false;
 
-void flash_config_save(uint32_t total_cells, uint32_t leds_per_cell)
-{
-    uint32_t now = millis();
-    if (now - s_lastSaveMs < FLASH_COOLDOWN_MS) return;
-    s_lastSaveMs = now;
-
-    InternalFS.remove(CONFIG_FILE);     /* LittleFS: remove then re-create */
-
-    File f(InternalFS);
-    if (!f.open(CONFIG_FILE, FILE_O_WRITE)) return;
-
-    f.write(reinterpret_cast<const uint8_t *>(&total_cells),   sizeof(total_cells));
-    f.write(reinterpret_cast<const uint8_t *>(&leds_per_cell), sizeof(leds_per_cell));
-    f.close();
+    InternalFS.remove(CONFIG_FILE);
+    return true;
 }

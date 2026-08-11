@@ -84,6 +84,30 @@ static bool decode_set_brightness(const uint8_t *b, size_t n, geckon_set_brightn
     return true;
 }
 
+static bool decode_set_idle(const uint8_t *b, size_t n, geckon_set_idle_t *o)
+{
+    /* Zeroed first, unlike the decoders above. proto3 omits a field left at
+     * its default, and `enabled = false` is exactly the value that matters
+     * here — an absent field would otherwise leave whatever the previous
+     * message wrote into the shared union. Zero is also the safe reading: it
+     * clamps to the minimum timeout and framerate below. */
+    o->enabled = 0; o->timeout_s = 0; o->fps = 0;
+
+    size_t pos = 0;
+    while (pos < n) {
+        uint64_t tag, val;
+        if (!read_varint(b, n, &pos, &tag)) return false;
+        if ((tag & 7) != 0)                  return false;
+        if (!read_varint(b, n, &pos, &val)) return false;
+        switch (tag >> 3) {
+        case 1: o->enabled   = static_cast<uint32_t>(val); break;
+        case 2: o->timeout_s = static_cast<uint32_t>(val); break;
+        case 3: o->fps       = static_cast<uint32_t>(val); break;
+        }
+    }
+    return true;
+}
+
 bool geckon_proto_decode(const uint8_t *buf, size_t len, geckon_message_t *out)
 {
     out->type = GECKON_MSG_NONE;
@@ -111,6 +135,9 @@ bool geckon_proto_decode(const uint8_t *buf, size_t len, geckon_message_t *out)
         case 5: /* GetDeviceInfo carries no fields — presence is the request */
                 out->type = GECKON_MSG_GET_DEVICE_INFO;
                 return true;
+        /* 6 is DeviceInfo, which this device sends and never receives. */
+        case 7: out->type = GECKON_MSG_SET_IDLE;
+                return decode_set_idle(sub, sub_n, &out->set_idle);
         }
     }
     return false;
@@ -139,6 +166,22 @@ static size_t write_field(uint8_t *buf, size_t cap, size_t pos,
     return write_varint(buf, cap, pos, value);
 }
 
+/* Writes one wire-type-2 field (tag + length + bytes). */
+static size_t write_string(uint8_t *buf, size_t cap, size_t pos,
+                           uint32_t field_no, const char *s, size_t max_len)
+{
+    size_t len = 0;
+    while (s != nullptr && s[len] != '\0' && len < max_len) len++;
+
+    pos = write_varint(buf, cap, pos, (static_cast<uint64_t>(field_no) << 3) | 2u);
+    if (pos > cap) return pos;
+    pos = write_varint(buf, cap, pos, len);
+    if (pos > cap || pos + len > cap) return cap + 1;
+
+    for (size_t i = 0; i < len; i++) buf[pos + i] = static_cast<uint8_t>(s[i]);
+    return pos + len;
+}
+
 size_t geckon_proto_encode_device_info(const geckon_device_info_t *info,
                                        uint8_t *buf, size_t cap)
 {
@@ -152,6 +195,9 @@ size_t geckon_proto_encode_device_info(const geckon_device_info_t *info,
     n = write_field(inner, sizeof(inner), n, 3, info->total_cells);
     n = write_field(inner, sizeof(inner), n, 4, info->leds_per_cell);
     n = write_field(inner, sizeof(inner), n, 5, info->led_count);
+    n = write_field(inner, sizeof(inner), n, 6, info->grid_width);
+    n = write_string(inner, sizeof(inner), n, 7, info->board_name,
+                     GECKON_BOARD_NAME_MAX_LEN);
     if (n > sizeof(inner)) return 0;
 
     /* Outer: GeckonMessage field 6, wire type 2 */

@@ -50,6 +50,15 @@ static bool decode_set_config(const uint8_t *b, size_t n, geckon_set_config_t *o
 
 static bool decode_set_animation(const uint8_t *b, size_t n, geckon_set_animation_t *o)
 {
+    /* Zeroed first, for the reason spelled out in decode_set_idle() below:
+     * proto3 omits a field left at its default, and the message structs share
+     * one union, so an absent field otherwise reads as whatever the previous
+     * command wrote. `phase = SYNC` is the default and by far the common case,
+     * so without this an effect sent after a Wave one would inherit the Wave. */
+    o->cell_index = 0; o->effect = 0;
+    o->r = 0; o->g = 0; o->b = 0;
+    o->speed = 0; o->phase = 0;
+
     size_t pos = 0;
     while (pos < n) {
         uint64_t tag, val;
@@ -63,6 +72,7 @@ static bool decode_set_animation(const uint8_t *b, size_t n, geckon_set_animatio
         case 4: o->g          = static_cast<uint32_t>(val); break;
         case 5: o->b          = static_cast<uint32_t>(val); break;
         case 6: o->speed      = static_cast<uint32_t>(val); break;
+        case 7: o->phase      = static_cast<uint32_t>(val); break;
         }
     }
     return true;

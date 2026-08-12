@@ -33,8 +33,14 @@
  * 3 = adds grid_width and board_name to DeviceInfo; the layout is fixed at
  *     build time and SetConfig no longer moves it.
  * 4 = adds SetIdle. Idle standby is off at power-on and configured by the
- *     app; a v3 device idles after 60s whether or not anyone asked.        */
-#define FW_VERSION          4
+ *     app; a v3 device idles after 60s whether or not anyone asked.
+ * 5 = adds the Comet/Twinkle/Fire/Aurora effects and the phase axis on
+ *     SetAnimation, plus the BLE DFU service. A v4 device decodes the phase
+ *     field as an unknown tag and skips it, so the effect still plays — in
+ *     sync, which is the safe reading of a phase it cannot honour.
+ *     v5 is also the first build a user can update over the air; everything
+ *     before it needs the USB cable.                                       */
+#define FW_VERSION          5
 
 /* Brightness everywhere in this file is RELATIVE to GECKON_MAX_BRIGHTNESS,
  * which the strip applies as a hard ceiling — 255 here is the brightest the
@@ -116,6 +122,24 @@ static uint32_t gridWidth()
     return GECKON_GRID_WIDTH;
 }
 
+/* Tells every cell where it sits on the strip, 0..1.
+ *
+ * Measured in physical LED position rather than cell index so the phase modes
+ * read smoothly under snake wiring — cell 4 of a 4-wide grid is the start of
+ * row 1, which is physically adjacent to cell 3, not a third of the way back.
+ * Runs once; anim_init() preserves what it sets. */
+static void initCellGeometry()
+{
+    uint32_t w = gridWidth();
+    for (uint32_t c = 0; c < totalCells && c < MAX_CELLS; c++) {
+        uint32_t start, end;
+        if (!mapping_get_led_range(totalCells, ledsPerCell, w, true, c, &start, &end))
+            continue;
+        anim_set_position(&cellAnims[c],
+                          static_cast<float>(start) / static_cast<float>(MAX_LEDS));
+    }
+}
+
 static void resetCellAnims()
 {
     geckon_rgb_t black{0, 0, 0};
@@ -188,18 +212,12 @@ static void ledPinHighDrive()
  * line or the supply rather than at the firmware.                         */
 static void startBootWave()
 {
-    uint32_t     w     = gridWidth();
     geckon_rgb_t white{255, 255, 255};
 
     for (uint32_t c = 0; c < totalCells && c < MAX_CELLS; c++) {
-        uint32_t start, end;
-        if (!mapping_get_led_range(totalCells, ledsPerCell, w, true, c, &start, &end))
-            continue;
-
-        anim_init(&cellAnims[c], ANIM_RAINBOW, white, 1);
-        /* Phase by physical LED position, not cell index, so the wave reads
-         * smoothly along the strip even under snake ordering. */
-        cellAnims[c].progress   = static_cast<float>(start) / static_cast<float>(MAX_LEDS);
+        /* Phase by physical LED position, which is what initCellGeometry()
+         * already measured — this used to poke progress per cell by hand. */
+        anim_init(&cellAnims[c], ANIM_RAINBOW, white, 1, ANIM_PHASE_WAVE);
         cellAnims[c].brightness = BOOT_BRIGHTNESS;
         savedBrightness[c]      = BOOT_BRIGHTNESS;
     }
@@ -256,6 +274,7 @@ static bool processCommands()
         case GECKON_MSG_SET_ANIMATION: {
             uint32_t      idx = msg.set_animation.cell_index;
             anim_effect_t fx  = anim_effect_from_id(msg.set_animation.effect);
+            anim_phase_t  ph  = anim_phase_from_id(msg.set_animation.phase);
             uint8_t       spd = static_cast<uint8_t>(msg.set_animation.speed);
             geckon_rgb_t  c{static_cast<uint8_t>(msg.set_animation.r),
                             static_cast<uint8_t>(msg.set_animation.g),
@@ -265,11 +284,11 @@ static bool processCommands()
              * last set so brightness survives independently of colour. */
             if (idx == GECKON_CELL_ALL) {
                 for (int i = 0; i < MAX_CELLS; i++) {
-                    anim_init(&cellAnims[i], fx, c, spd);
+                    anim_init(&cellAnims[i], fx, c, spd, ph);
                     cellAnims[i].brightness = savedBrightness[i];
                 }
             } else if (idx < MAX_CELLS) {
-                anim_init(&cellAnims[idx], fx, c, spd);
+                anim_init(&cellAnims[idx], fx, c, spd, ph);
                 cellAnims[idx].brightness = savedBrightness[idx];
             }
             break;
@@ -366,6 +385,7 @@ void setup()
     flash_config_init();
     flash_config_purge_stale();
 
+    initCellGeometry();
     resetCellAnims();
     startBootWave();
 

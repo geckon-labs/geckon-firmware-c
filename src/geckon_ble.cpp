@@ -26,6 +26,18 @@ static BLEService        s_svc(kSvcUuid);
 static BLECharacteristic s_rxChar(kRxUuid);
 static BLECharacteristic s_txChar(kTxUuid);
 
+/* Nordic Secure DFU, served by the Adafruit bootloader already on the board.
+ *
+ * A Geckon is a sealed box: once it ships there is no cable, so without this
+ * every firmware fix would be limited to units still on a bench. Writing to
+ * this characteristic reboots into the bootloader, which then takes the update
+ * over the same radio.
+ *
+ * Present from v5 on. Boxes flashed with v4 or earlier cannot be reached this
+ * way — they were built before the service existed, and that is exactly the
+ * problem it stops repeating. */
+static BLEDfu s_dfu;
+
 static geckon_ble_write_cb_t s_writeCb = nullptr;
 
 /* BLE write callback — runs in BLE task context */
@@ -63,6 +75,11 @@ void geckon_ble_begin(geckon_ble_write_cb_t cb)
 
     Bluefruit.Periph.setConnectCallback(onConnect);
     Bluefruit.Periph.setDisconnectCallback(onDisconnect);
+
+    /* Before the Geckon service, so DFU keeps a fixed handle range as this
+     * protocol grows — an updater that has to rediscover handles after every
+     * firmware change is one more thing that can strand a sealed box. */
+    s_dfu.begin();
 
     /* Register GATT service + characteristics */
     s_svc.begin();

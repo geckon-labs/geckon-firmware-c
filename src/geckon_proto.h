@@ -33,6 +33,7 @@ typedef struct {
     uint32_t effect;
     uint32_t r, g, b;
     uint32_t speed;
+    uint32_t phase;   /* anim_phase_t — how cell position offsets the cycle */
 } geckon_set_animation_t;
 
 typedef struct {

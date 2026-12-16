@@ -2,6 +2,13 @@
 
 Firmware for Geckon, a lighting box for collectibles: an addressable LED strip, split into cells, that you control from the Geckon phone app over Bluetooth LE.
 
+## Demo
+
+<p align="center">
+  <img src="docs/demo.gif" height="360" alt="Changing colours on the LED strip from the Geckon app">
+  <img src="docs/hardware.jpg" height="360" alt="Pro Micro nRF52840 on a breadboard, wired to the lit WS2812B strip">
+</p>
+
 ## Hardware
 
 - Board: Pro Micro nRF52840 (built with the Nice!Nano board definition)

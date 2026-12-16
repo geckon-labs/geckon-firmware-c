@@ -4,8 +4,8 @@ Firmware for Geckon, a lighting box for collectibles: an addressable LED strip, 
 
 ## Hardware
 
-- nRF52840 board: Nice!Nano / ProMicro nRF52840 SuperMini
-- WS2812B (NeoPixel) strip on P0.06
+- Board: Pro Micro nRF52840 (built with the Nice!Nano board definition)
+- LEDs: WS2812B SMD 5050 RGBIC strip, 144 LEDs, data on P0.06
 - P0.13 switches the 3.3 V rail to the LEDs
 
 ## Board profiles

@@ -4,9 +4,10 @@ Firmware for Geckon, a lighting box for collectibles: an addressable LED strip, 
 
 ## Demo
 
-![Changing colours on the LED strip from the Geckon app](docs/demo.gif)
-
-![Pro Micro nRF52840 on a breadboard, wired to the lit WS2812B strip](docs/hardware.jpg)
+<p align="center">
+  <img src="docs/demo.gif" height="360" alt="Changing colours on the LED strip from the Geckon app">
+  <img src="docs/hardware.jpg" height="360" alt="Pro Micro nRF52840 on a breadboard, wired to the lit WS2812B strip">
+</p>
 
 ## Hardware
 
